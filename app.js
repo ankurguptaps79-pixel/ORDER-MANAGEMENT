@@ -589,6 +589,23 @@ function exportCSV() {
 }
 
 // ─────────────────────────────────────────────────────────────
+//  EXPOSE FUNCTIONS TO WINDOW
+//  Required because type="module" scopes functions away from
+//  inline onclick= handlers in HTML
+// ─────────────────────────────────────────────────────────────
+
+window.show        = show;
+window.openNew     = openNew;
+window.saveOrder   = saveOrder;
+window.closeModal  = closeModal;
+window.openDetail  = openDetail;
+window.advance     = advance;
+window.lookupPortal= lookupPortal;
+window.exportPDF   = exportPDF;
+window.exportCSV   = exportCSV;
+window.renderOrders= renderOrders;
+
+// ─────────────────────────────────────────────────────────────
 //  INIT
 // ─────────────────────────────────────────────────────────────
 
