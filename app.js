@@ -1,6 +1,23 @@
-// ──────────────────────────────────────────────
-//  DATA
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  FIREBASE CONFIG
+//  1. Go to https://console.firebase.google.com
+//  2. Create a project → Add a Web App → copy the config below
+//  3. Go to Firestore Database → Create database → Start in test mode
+//  Replace the placeholder values below with your own config
+// ─────────────────────────────────────────────────────────────
+
+const FIREBASE_CONFIG = {
+  apiKey:            "AIzaSyDOjByXk815K4hRRSSNg8km6ufNKX6zokc",
+  authDomain:        "pradeep-sales-oms.firebaseapp.com",
+  projectId:         "pradeep-sales-oms",
+  storageBucket:     "pradeep-sales-oms.firebasestorage.app",
+  messagingSenderId: "1082894158097",
+  appId:             "1:1082894158097:web:450f01a58580b18fbee4b0"
+};
+
+// ─────────────────────────────────────────────────────────────
+//  CONSTANTS
+// ─────────────────────────────────────────────────────────────
 
 const STATUSES = [
   { key: 'received',   label: 'Received',   dot: '#1e5fa8', pill: 's-received'   },
@@ -11,23 +28,84 @@ const STATUSES = [
 
 const SLA = { normal: 120, urgent: 30, critical: 15 };
 
-let orders = [];
-let counter = 1;
+// ─────────────────────────────────────────────────────────────
+//  FIREBASE INIT
+// ─────────────────────────────────────────────────────────────
+
+import { initializeApp }                              from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getFirestore, collection, doc, addDoc,
+         updateDoc, onSnapshot, query,
+         orderBy, serverTimestamp }                   from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+const firebaseApp = initializeApp(FIREBASE_CONFIG);
+const db          = getFirestore(firebaseApp);
+const ORDERS_COL  = collection(db, "orders");
+
+// ─────────────────────────────────────────────────────────────
+//  LOCAL STATE  (kept in sync from Firestore listener)
+// ─────────────────────────────────────────────────────────────
+
+let orders = [];   // always a mirror of Firestore, newest first
+
+// ─────────────────────────────────────────────────────────────
+//  ORDER ID GENERATOR
+// ─────────────────────────────────────────────────────────────
 
 function genId() {
-  const d = new Date();
-  const s = `${String(d.getFullYear()).slice(2)}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
-  return `ORD-${s}-${String(counter++).padStart(3,'0')}`;
+  const d  = new Date();
+  const ds = `${String(d.getFullYear()).slice(2)}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
+  const rand = String(Math.floor(Math.random() * 900) + 100); // 3-digit random suffix avoids collisions
+  return `ORD-${ds}-${rand}`;
 }
 
-// ──────────────────────────────────────────────
-//  SLA
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  REAL-TIME LISTENER  — keeps orders[] synced from Firestore
+// ─────────────────────────────────────────────────────────────
+
+function startListener() {
+  const q = query(ORDERS_COL, orderBy("receivedAt", "desc"));
+
+  onSnapshot(q, (snapshot) => {
+    orders = snapshot.docs.map(d => {
+      const data = d.data();
+      return {
+        ...data,
+        _docId:     d.id,
+        receivedAt: data.receivedAt?.toMillis ? data.receivedAt.toMillis() : data.receivedAt,
+        timeline:   (data.timeline || []).map(t => ({
+          ...t,
+          ts: t.ts?.toMillis ? t.ts.toMillis() : t.ts,
+        })),
+      };
+    });
+
+    renderDash();
+    renderBoard();
+    renderOrders();
+
+    // Update sidebar open count
+    const open = orders.filter(o => o.status !== 'dispatched').length;
+    document.getElementById('nc-open').textContent = open;
+    document.getElementById('nc-open').classList.toggle('show', open > 0);
+  }, (err) => {
+    console.error("Firestore listener error:", err);
+    showDbError(err.message);
+  });
+}
+
+function showDbError(msg) {
+  const bar = document.getElementById('dbErrorBar');
+  if (bar) { bar.style.display = 'flex'; bar.querySelector('span').textContent = msg; }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  SLA HELPERS
+// ─────────────────────────────────────────────────────────────
 
 function slaInfo(o) {
   if (o.status === 'dispatched') return { st: 'done', pct: 100, rem: 0, el: 0 };
   const limitMs = SLA[o.priority] * 60000;
-  const el = Date.now() - o.receivedAt;
+  const el  = Date.now() - o.receivedAt;
   const pct = Math.min(100, Math.round(el / limitMs * 100));
   const rem = Math.max(0, limitMs - el);
   let st = 'ok';
@@ -49,9 +127,9 @@ function fmtDate(ts) {
          d.toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit',hour12:true});
 }
 
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 //  BADGES / PILLS
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 
 function statusPill(key) {
   const s = STATUSES.find(x => x.key === key);
@@ -77,22 +155,20 @@ function slaChip(o) {
   return `<span class="sla-chip sla-ok">${fmtMs(s.rem)}</span>`;
 }
 
-// ──────────────────────────────────────────────
-//  RENDER DASHBOARD
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  RENDER — DASHBOARD
+// ─────────────────────────────────────────────────────────────
 
 function renderDash() {
   const today = new Date(); today.setHours(0,0,0,0);
-  const open = orders.filter(o => o.status !== 'dispatched');
-  const done = orders.filter(o => o.status === 'dispatched' && o.receivedAt >= today.getTime());
+  const open   = orders.filter(o => o.status !== 'dispatched');
+  const done   = orders.filter(o => o.status === 'dispatched' && o.receivedAt >= today.getTime());
   const alerts = open.filter(o => slaInfo(o).st !== 'ok');
 
   document.getElementById('k-total').textContent = orders.length;
   document.getElementById('k-open').textContent  = open.length;
   document.getElementById('k-done').textContent  = done.length;
   document.getElementById('k-sla').textContent   = alerts.length;
-  document.getElementById('nc-open').textContent = open.length;
-  document.getElementById('nc-open').classList.toggle('show', open.length > 0);
 
   const tbl = document.getElementById('dashTable');
   if (!orders.length) {
@@ -118,14 +194,16 @@ function renderDash() {
   </table>`;
 }
 
-// ──────────────────────────────────────────────
-//  RENDER BOARD
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  RENDER — LIVE BOARD
+// ─────────────────────────────────────────────────────────────
 
 function renderBoard() {
   const board = document.getElementById('pipeline');
+  if (!board) return;
+
   board.innerHTML = STATUSES.map(s => {
-    const col = orders.filter(o => o.status === s.key);
+    const col   = orders.filter(o => o.status === s.key);
     const cards = col.map(o => {
       const sla = slaInfo(o);
       const cls = sla.st === 'breach' ? 'sla-breach' : sla.st === 'warn' ? 'sla-warn' : '';
@@ -158,9 +236,9 @@ function renderBoard() {
   }).join('');
 }
 
-// ──────────────────────────────────────────────
-//  RENDER ORDERS TABLE
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  RENDER — ALL ORDERS TABLE
+// ─────────────────────────────────────────────────────────────
 
 function renderOrders() {
   const q       = (document.getElementById('srch')?.value || '').toLowerCase();
@@ -175,6 +253,7 @@ function renderOrders() {
   if (fSrc)    list = list.filter(o => o.source === fSrc);
 
   const wrap = document.getElementById('ordersTable');
+  if (!wrap) return;
 
   if (!list.length) {
     wrap.innerHTML = `<div class="empty-state"><div class="empty-icon">🔍</div><div class="empty-title">${orders.length ? 'No matching orders' : 'No orders yet'}</div><div class="empty-sub">${orders.length ? 'Try adjusting your filters' : 'Click <strong>+ New Order</strong> to get started'}</div></div>`;
@@ -200,9 +279,9 @@ function renderOrders() {
   </table>`;
 }
 
-// ──────────────────────────────────────────────
-//  ORDER DETAIL
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  ORDER DETAIL MODAL
+// ─────────────────────────────────────────────────────────────
 
 function openDetail(id) {
   const o = orders.find(x => x.id === id);
@@ -211,24 +290,21 @@ function openDetail(id) {
   document.getElementById('d-id').textContent = o.id;
   document.getElementById('d-sub').innerHTML = `${srcBadge(o.source)} ${prioBadge(o.priority)} · ${o.area || 'No area'}`;
 
-  const si = STATUSES.findIndex(s => s.key === o.status);
-  const sla = slaInfo(o);
+  const si   = STATUSES.findIndex(s => s.key === o.status);
   const next = si < STATUSES.length - 1 ? STATUSES[si + 1] : null;
 
-  // Progress flow
   const flow = STATUSES.map((s, i) => {
     const done = i < si, cur = i === si;
-    const cls = done ? 'done' : cur ? 'cur' : '';
+    const cls  = done ? 'done' : cur ? 'cur' : '';
     return `<div class="prog-step">
       <div class="prog-dot ${cls}">${done ? '✓' : cur ? '●' : ''}</div>
       <div class="prog-label ${cls}">${s.label}</div>
     </div>${i < STATUSES.length - 1 ? `<div class="prog-line ${i < si ? 'done' : ''}"></div>` : ''}`;
   }).join('');
 
-  // Timeline
   const tl = o.timeline.map((t, i) => {
     const isLast = i === o.timeline.length - 1;
-    const dur = i > 0 ? fmtMs(t.ts - o.timeline[i-1].ts) : null;
+    const dur    = i > 0 ? fmtMs(t.ts - o.timeline[i-1].ts) : null;
     return `<div class="tl-item">
       <div class="tl-dot ${isLast ? 'cur' : 'done'}">${isLast ? '●' : '✓'}</div>
       <div>
@@ -269,41 +345,59 @@ function openDetail(id) {
   document.getElementById('detailModal').classList.add('open');
 }
 
-function advance(id) {
-  const o = orders.find(x => x.id === id);
+// ─────────────────────────────────────────────────────────────
+//  ADVANCE STATUS  — writes to Firestore
+// ─────────────────────────────────────────────────────────────
+
+async function advance(id) {
+  const o  = orders.find(x => x.id === id);
   if (!o) return;
   const si = STATUSES.findIndex(s => s.key === o.status);
   if (si >= STATUSES.length - 1) return;
-  const user = document.getElementById('advUser')?.value || 'System';
-  const next = STATUSES[si + 1];
-  o.status = next.key;
-  o.timeline.push({ status: next.key, label: next.label, ts: Date.now(), user });
-  toast('Status Updated', `${o.id} → ${next.label}`, '#1a7a4a');
+
+  const user    = document.getElementById('advUser')?.value || 'System';
+  const next    = STATUSES[si + 1];
+  const newStep = { status: next.key, label: next.label, ts: Date.now(), user };
+
+  try {
+    const ref = doc(db, "orders", o._docId);
+    await updateDoc(ref, {
+      status:   next.key,
+      timeline: [...o.timeline, newStep],
+    });
+    toast('Status Updated', `${o.id} → ${next.label}`, '#1a7a4a');
+  } catch (err) {
+    toast('Save failed', err.message, '#dc2626');
+  }
+
   closeModal('detailModal');
-  renderDash();
-  renderBoard();
-  renderOrders();
+  // No manual refresh needed — onSnapshot fires automatically
 }
 
-// ──────────────────────────────────────────────
-//  NEW ORDER
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  NEW ORDER MODAL
+// ─────────────────────────────────────────────────────────────
 
 function openNew() {
   const id = genId();
-  document.getElementById('f-id').value = id;
+  document.getElementById('f-id').value          = id;
   document.getElementById('newOrderId').textContent = id;
-  document.getElementById('f-time').value = new Date().toLocaleString('en-IN');
+  document.getElementById('f-time').value        = new Date().toLocaleString('en-IN');
   ['f-retailer','f-mobile','f-area','f-remarks'].forEach(i => document.getElementById(i).value = '');
   document.getElementById('newModal').classList.add('open');
 }
 
-function saveOrder() {
+// ─────────────────────────────────────────────────────────────
+//  SAVE NEW ORDER  — writes to Firestore
+// ─────────────────────────────────────────────────────────────
+
+async function saveOrder() {
   const retailer = document.getElementById('f-retailer').value.trim();
   const mobile   = document.getElementById('f-mobile').value.trim();
   if (!retailer) { alert('Please enter retailer name.'); return; }
   if (!mobile)   { alert('Please enter mobile number.'); return; }
 
+  const now = Date.now();
   const o = {
     id:         document.getElementById('f-id').value,
     retailer,
@@ -314,25 +408,28 @@ function saveOrder() {
     priority:   document.getElementById('f-priority').value.split(' ')[0],
     remarks:    document.getElementById('f-remarks').value.trim(),
     status:     'received',
-    receivedAt: Date.now(),
-    timeline:   [{ status:'received', label:'Order Received', ts: Date.now(), user:'Ankur' }],
+    receivedAt: now,
+    timeline:   [{ status:'received', label:'Order Received', ts: now, user:'Ankur' }],
   };
 
-  orders.unshift(o);
-  closeModal('newModal');
-  toast('Order Created', `${o.id} — ${retailer}`, '#1a7a4a');
-  refreshAll();
+  try {
+    await addDoc(ORDERS_COL, o);
+    closeModal('newModal');
+    toast('Order Created', `${o.id} — ${retailer}`, '#1a7a4a');
+  } catch (err) {
+    toast('Save failed', err.message, '#dc2626');
+  }
+  // No manual refresh — onSnapshot fires automatically
 }
 
-// ──────────────────────────────────────────────
-//  RETAILER PORTAL
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  RETAILER PORTAL  — reads from local orders[] (already synced)
+// ─────────────────────────────────────────────────────────────
 
 function lookupPortal() {
-  const id = document.getElementById('portalInput').value.trim();
-  const o  = orders.find(x => x.id === id);
+  const id  = document.getElementById('portalInput').value.trim();
+  const o   = orders.find(x => x.id === id);
   const res = document.getElementById('portalResult');
-  const card = document.getElementById('portalCard');
 
   if (!o) { res.style.display = 'none'; alert('Order not found. Please check the ID.'); return; }
 
@@ -351,12 +448,12 @@ function lookupPortal() {
       <div><div class="tl-status">${s.label}</div><div class="tl-meta">Pending</div></div>
     </div>`).join('');
 
-  const sla = slaInfo(o);
+  const sla    = slaInfo(o);
   const etaTxt = o.status === 'dispatched'
     ? '<span style="color:var(--green)">✓ Your order has been dispatched.</span>'
     : `Estimated ready in approx. <strong>${fmtMs(sla.rem)}</strong>`;
 
-  card.innerHTML = `
+  document.getElementById('portalCard').innerHTML = `
     <div style="font-size:20px;font-weight:600;color:var(--accent);margin-bottom:2px">${o.id}</div>
     <div style="font-size:15px;font-weight:500;margin-bottom:2px">${o.retailer}</div>
     <div style="font-size:12px;color:var(--text3);margin-bottom:14px">Received ${fmtDate(o.receivedAt)} · ${prioBadge(o.priority)}</div>
@@ -369,9 +466,9 @@ function lookupPortal() {
     <div class="timeline">${pubTl}${pending}</div>`;
 }
 
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 //  NAVIGATION
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 
 const VIEWS = { dashboard:'Dashboard', board:'Live Board', orders:'All Orders', portal:'Retailer Portal' };
 
@@ -381,21 +478,19 @@ function show(name) {
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.getElementById(`nav-${name}`)?.classList.add('active');
   document.getElementById('pageTitle').textContent = VIEWS[name] || name;
-  if (name === 'board')   renderBoard();
-  if (name === 'orders')  renderOrders();
-  if (name === 'portal')  {};
+  if (name === 'board')  renderBoard();
+  if (name === 'orders') renderOrders();
 }
 
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
-// Close on overlay click
 document.querySelectorAll('.overlay').forEach(ov => {
   ov.addEventListener('click', e => { if (e.target === ov) ov.classList.remove('open'); });
 });
 
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 //  TOAST
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 
 function toast(title, body, color) {
   document.getElementById('toastTitle').textContent = title;
@@ -406,27 +501,22 @@ function toast(title, body, color) {
   setTimeout(() => t.classList.remove('show'), 3500);
 }
 
-// ──────────────────────────────────────────────
-//  EXPORT
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+//  EXPORT — PDF
+// ─────────────────────────────────────────────────────────────
 
 function exportPDF() {
   if (!orders.length) { alert('No orders to export.'); return; }
 
   const date = new Date().toLocaleDateString('en-IN', { day:'2-digit', month:'short', year:'numeric' });
   const rows = orders.map(o => {
-    const sla = slaInfo(o);
+    const sla     = slaInfo(o);
     const slaText = sla.st === 'done' ? 'Done' : sla.st === 'breach' ? 'Breached' : sla.st === 'warn' ? 'Warning' : 'On Track';
     return `<tr>
-      <td>${o.id}</td>
-      <td>${o.retailer}</td>
-      <td>${o.mobile}</td>
-      <td>${o.salesman}</td>
-      <td>${o.source}</td>
+      <td>${o.id}</td><td>${o.retailer}</td><td>${o.mobile}</td>
+      <td>${o.salesman}</td><td>${o.source}</td>
       <td>${STATUSES.find(s=>s.key===o.status)?.label||o.status}</td>
-      <td>${o.priority}</td>
-      <td>${fmtDate(o.receivedAt)}</td>
-      <td>${slaText}</td>
+      <td>${o.priority}</td><td>${fmtDate(o.receivedAt)}</td><td>${slaText}</td>
     </tr>`;
   }).join('');
 
@@ -438,106 +528,68 @@ function exportPDF() {
     </div>`;
   }).join('');
 
-  const html = `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
+  const html = `<!DOCTYPE html><html><head><meta charset="UTF-8">
 <title>Pradeep Sales — Orders Report</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 12px; color: #1a1916; background: #fff; padding: 32px; }
-  .header { border-bottom: 2px solid #d4570e; padding-bottom: 16px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: flex-end; }
-  .brand { font-size: 22px; font-weight: 700; color: #1a1916; }
-  .brand span { color: #d4570e; }
-  .report-meta { font-size: 11px; color: #6b6860; text-align: right; line-height: 1.6; }
-  .summary { background: #f7f6f3; border-radius: 8px; padding: 16px 20px; margin-bottom: 20px; }
-  .summary-title { font-size: 11px; font-weight: 600; color: #a8a49d; text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 10px; }
-  .kpi-row { display: flex; gap: 24px; flex-wrap: wrap; margin-bottom: 12px; }
-  .kpi { text-align: center; }
-  .kpi-num { font-size: 26px; font-weight: 700; color: #1a1916; line-height: 1; }
-  .kpi-label { font-size: 10px; color: #6b6860; text-transform: uppercase; letter-spacing: 0.05em; margin-top: 3px; }
-  table { width: 100%; border-collapse: collapse; font-size: 11px; }
-  th { background: #f7f6f3; text-align: left; padding: 8px 10px; font-size: 10px; font-weight: 600; color: #6b6860; text-transform: uppercase; letter-spacing: 0.05em; border-bottom: 1px solid #e5e2db; }
-  td { padding: 8px 10px; border-bottom: 1px solid #f0ede8; color: #1a1916; vertical-align: middle; }
-  tr:last-child td { border-bottom: none; }
-  tr:nth-child(even) td { background: #fafaf8; }
-  .status-received   { color: #1e5fa8; font-weight: 500; }
-  .status-processing { color: #b5650a; font-weight: 500; }
-  .status-billing    { color: #5b3f9e; font-weight: 500; }
-  .status-dispatched { color: #1a7a4a; font-weight: 500; }
-  .footer { margin-top: 24px; padding-top: 12px; border-top: 1px solid #e5e2db; font-size: 10px; color: #a8a49d; display: flex; justify-content: space-between; }
-  @media print {
-    body { padding: 16px; }
-    @page { margin: 16mm; }
-  }
-</style>
-</head>
-<body>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:12px;color:#1a1916;background:#fff;padding:32px}
+  .header{border-bottom:2px solid #d4570e;padding-bottom:16px;margin-bottom:20px;display:flex;justify-content:space-between;align-items:flex-end}
+  .brand{font-size:22px;font-weight:700;color:#1a1916}.brand span{color:#d4570e}
+  .summary{background:#f7f6f3;border-radius:8px;padding:16px 20px;margin-bottom:20px}
+  table{width:100%;border-collapse:collapse;font-size:11px}
+  th{background:#f7f6f3;text-align:left;padding:8px 10px;font-size:10px;font-weight:600;color:#6b6860;text-transform:uppercase;letter-spacing:.05em;border-bottom:1px solid #e5e2db}
+  td{padding:8px 10px;border-bottom:1px solid #f0ede8;color:#1a1916;vertical-align:middle}
+  tr:last-child td{border-bottom:none}
+  tr:nth-child(even) td{background:#fafaf8}
+  .footer{margin-top:24px;padding-top:12px;border-top:1px solid #e5e2db;font-size:10px;color:#a8a49d;display:flex;justify-content:space-between}
+  @media print{body{padding:16px}@page{margin:16mm}}
+</style></head><body>
   <div class="header">
-    <div>
-      <div class="brand"><span>Pradeep</span> Sales</div>
-      <div style="font-size:11px;color:#6b6860;margin-top:3px">Prayagraj, Uttar Pradesh · Authorised Distributor</div>
-    </div>
-    <div class="report-meta">
+    <div><div class="brand"><span>Pradeep</span> Sales</div>
+    <div style="font-size:11px;color:#6b6860;margin-top:3px">Prayagraj, Uttar Pradesh · Authorised Distributor</div></div>
+    <div style="font-size:11px;color:#6b6860;text-align:right;line-height:1.6">
       <div style="font-size:13px;font-weight:600;color:#1a1916">Orders Report</div>
-      <div>Generated: ${date}</div>
-      <div>Total Orders: ${orders.length}</div>
+      <div>Generated: ${date}</div><div>Total Orders: ${orders.length}</div>
     </div>
   </div>
-
   <div class="summary">
-    <div class="summary-title">Pipeline Summary</div>
-    <div class="kpi-row">
-      <div class="kpi"><div class="kpi-num">${orders.length}</div><div class="kpi-label">Total</div></div>
-      <div class="kpi"><div class="kpi-num">${orders.filter(o=>o.status!=='dispatched').length}</div><div class="kpi-label">Open</div></div>
-      <div class="kpi"><div class="kpi-num">${orders.filter(o=>o.status==='dispatched').length}</div><div class="kpi-label">Dispatched</div></div>
-      <div class="kpi"><div class="kpi-num" style="color:#dc2626">${orders.filter(o=>slaInfo(o).st==='breach').length}</div><div class="kpi-label">SLA Breach</div></div>
+    <div style="font-size:11px;font-weight:600;color:#a8a49d;text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px">Pipeline Summary</div>
+    <div style="display:flex;gap:24px;flex-wrap:wrap;margin-bottom:12px">
+      <div style="text-align:center"><div style="font-size:26px;font-weight:700;color:#1a1916;line-height:1">${orders.length}</div><div style="font-size:10px;color:#6b6860;text-transform:uppercase;letter-spacing:.05em;margin-top:3px">Total</div></div>
+      <div style="text-align:center"><div style="font-size:26px;font-weight:700;color:#1a1916;line-height:1">${orders.filter(o=>o.status!=='dispatched').length}</div><div style="font-size:10px;color:#6b6860;text-transform:uppercase;letter-spacing:.05em;margin-top:3px">Open</div></div>
+      <div style="text-align:center"><div style="font-size:26px;font-weight:700;color:#1a1916;line-height:1">${orders.filter(o=>o.status==='dispatched').length}</div><div style="font-size:10px;color:#6b6860;text-transform:uppercase;letter-spacing:.05em;margin-top:3px">Dispatched</div></div>
     </div>
     <div>${statusSummary}</div>
   </div>
-
-  <table>
-    <thead><tr><th>Order ID</th><th>Retailer</th><th>Mobile</th><th>Salesman</th><th>Source</th><th>Status</th><th>Priority</th><th>Received</th><th>SLA</th></tr></thead>
-    <tbody>${rows}</tbody>
-  </table>
-
-  <div class="footer">
-    <div>Pradeep Sales Order Management System</div>
-    <div>Printed on ${date}</div>
-  </div>
-</body>
-</html>`;
+  <table><thead><tr><th>Order ID</th><th>Retailer</th><th>Mobile</th><th>Salesman</th><th>Source</th><th>Status</th><th>Priority</th><th>Received</th><th>SLA</th></tr></thead>
+  <tbody>${rows}</tbody></table>
+  <div class="footer"><div>Pradeep Sales Order Management System</div><div>Printed on ${date}</div></div>
+</body></html>`;
 
   const w = window.open('', '_blank');
   w.document.write(html);
   w.document.close();
   w.focus();
-  setTimeout(() => { w.print(); }, 400);
+  setTimeout(() => w.print(), 400);
 }
+
+// ─────────────────────────────────────────────────────────────
+//  EXPORT — CSV
+// ─────────────────────────────────────────────────────────────
 
 function exportCSV() {
   if (!orders.length) { alert('No orders to export.'); return; }
-  const hdr = ['Order ID','Retailer','Mobile','Salesman','Source','Status','Priority','Received'];
+  const hdr  = ['Order ID','Retailer','Mobile','Salesman','Source','Status','Priority','Received'];
   const rows = orders.map(o => [o.id,o.retailer,o.mobile,o.salesman,o.source,o.status,o.priority,fmtDate(o.receivedAt)]);
-  const csv = [hdr, ...rows].map(r => r.join(',')).join('\n');
-  const a = document.createElement('a');
-  a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
+  const csv  = [hdr,...rows].map(r => r.join(',')).join('\n');
+  const a    = document.createElement('a');
+  a.href     = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
   a.download = `orders-${new Date().toISOString().slice(0,10)}.csv`;
   a.click();
 }
 
-// ──────────────────────────────────────────────
-//  REFRESH
-// ──────────────────────────────────────────────
-
-function refreshAll() {
-  renderDash();
-  renderBoard();
-  renderOrders();
-}
-
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 //  INIT
-// ──────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
 
-renderDash();
+startListener();
